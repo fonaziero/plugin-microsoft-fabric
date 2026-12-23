@@ -7,6 +7,7 @@ import com.github.tomakehurst.wiremock.stubbing.Scenario;
 import io.kestra.core.exceptions.KilledException;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
+import io.kestra.core.models.tasks.RunnableTaskException;
 import io.kestra.core.runners.RunContextFactory;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.AfterAll;
@@ -65,6 +66,7 @@ class WaitForJobTest {
         assertThat(output.getStatus(), is("Completed"));
         assertThat(output.getStartTimeUtc(), is("2026-12-22T10:00:00Z"));
         assertThat(output.getEndTimeUtc(), is("2026-12-22T10:05:00Z"));
+        assertThat(output.getFailureReason(), nullValue());
         wireMock.verify(2, getRequestedFor(urlEqualTo(ids.pollPath()))
             .withHeader("Authorization", equalTo("Bearer test-token")));
         // it never submits a job
@@ -80,10 +82,14 @@ class WaitForJobTest {
                 {"id":"%s","status":"Failed","failureReason":{"errorCode":"NotebookExecutionFailed","message":"Cell 3 raised an error"}}
                 """.formatted(ids.jobInstanceId))));
 
-        var error = assertThrows(RuntimeException.class, () -> task(ids, false).run(runContextFactory.of()));
+        var error = assertThrows(RunnableTaskException.class, () -> task(ids, false).run(runContextFactory.of()));
 
         assertThat(error.getMessage(), containsString("Failed"));
         assertThat(error.getMessage(), containsString("NotebookExecutionFailed: Cell 3 raised an error"));
+        var output = (WaitForJob.Output) error.getOutput();
+        assertThat(output.getStatus(), is("Failed"));
+        assertThat(output.getFailureReason(), is("NotebookExecutionFailed: Cell 3 raised an error"));
+        assertThat(output.getJobInstanceId(), is(ids.jobInstanceId));
     }
 
     @Test
@@ -93,9 +99,12 @@ class WaitForJobTest {
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
             .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"Cancelled\"}")));
 
-        var error = assertThrows(RuntimeException.class, () -> task(ids, false).run(runContextFactory.of()));
+        var error = assertThrows(RunnableTaskException.class, () -> task(ids, false).run(runContextFactory.of()));
 
         assertThat(error.getMessage(), containsString("Cancelled"));
+        var output = (WaitForJob.Output) error.getOutput();
+        assertThat(output.getStatus(), is("Cancelled"));
+        assertThat(output.getFailureReason(), nullValue());
     }
 
     @Test

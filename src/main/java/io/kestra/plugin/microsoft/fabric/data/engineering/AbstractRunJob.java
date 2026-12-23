@@ -90,6 +90,9 @@ abstract class AbstractRunJob extends AbstractEngineering {
         }
 
         var jobInstance = pollUntilTerminal(runContext, httpConfiguration, locationHeader, jobInstanceId, jobType, token, rPollFrequency, rTimeout);
+        if (TERMINAL_FAILED.contains(jobInstance.getStatus())) {
+            throw new RuntimeException(failureMessage(jobType, jobInstance));
+        }
         return new JobResult(jobInstanceId, jobInstance.getStatus());
     }
 }

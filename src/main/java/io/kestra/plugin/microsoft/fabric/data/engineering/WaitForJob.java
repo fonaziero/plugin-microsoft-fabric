@@ -6,6 +6,7 @@ import io.kestra.core.models.annotations.Plugin;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
+import io.kestra.core.models.tasks.RunnableTaskException;
 import io.kestra.core.runners.RunContext;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotNull;
@@ -112,12 +113,19 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
 
         var jobInstance = pollUntilTerminal(runContext, httpConfiguration, jobInstanceUrl, rJobInstanceId, "Fabric", token, rPollFrequency, rTimeout);
 
-        return Output.builder()
+        var output = Output.builder()
             .jobInstanceId(rJobInstanceId)
             .status(jobInstance.getStatus())
+            .failureReason(jobInstance.failureMessage())
             .startTimeUtc(jobInstance.getStartTimeUtc())
             .endTimeUtc(jobInstance.getEndTimeUtc())
             .build();
+
+        if (TERMINAL_FAILED.contains(jobInstance.getStatus())) {
+            // The outputs stay on the failed task run, so an errors branch can read failureReason.
+            throw new RunnableTaskException(failureMessage("Fabric", jobInstance), output);
+        }
+        return output;
     }
 
     @Builder
@@ -128,6 +136,12 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
 
         @Schema(title = "Final status", description = "Terminal status of the job instance")
         private final String status;
+
+        @Schema(
+            title = "Failure reason",
+            description = "Error code and message that Fabric returned for a `Failed`, `Cancelled` or `Deduped` job; null when the job completed. The task fails in those states, and this output stays on the failed task run."
+        )
+        private final String failureReason;
 
         @Schema(title = "Start time (UTC)", description = "Start time of the job instance as returned by the Fabric API")
         private final String startTimeUtc;

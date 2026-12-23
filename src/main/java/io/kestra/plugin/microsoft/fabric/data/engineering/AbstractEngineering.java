@@ -204,8 +204,9 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     }
 
     /**
-     * Polls a job instance until it reaches a terminal state. Returns the last job instance on {@code Completed}, throws
-     * on {@code Failed}, {@code Cancelled} or {@code Deduped}, on timeout, and when the task is killed.
+     * Polls a job instance until it reaches a terminal state and returns it: {@code Completed}, or one of
+     * {@link #TERMINAL_FAILED}, which the caller reports with {@link #failureMessage}. Throws on timeout and when the
+     * task is killed.
      */
     protected JobInstanceResponse pollUntilTerminal(
         RunContext runContext,
@@ -235,8 +236,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
                 return jobInstance;
             }
             if (TERMINAL_FAILED.contains(status)) {
-                var reason = jobInstance.failureMessage();
-                throw new RuntimeException(jobType + " job ended with status: " + status + (reason != null ? " (" + reason + ")" : ""));
+                return jobInstance;
             }
             if (Instant.now().isAfter(deadline)) {
                 throw new TimeoutException(jobType + " job '" + jobInstanceId + "' did not complete within " + timeout + "; last status: " + status);
@@ -244,6 +244,11 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
 
             awaitCancellable(pollFrequency);
         }
+    }
+
+    protected static String failureMessage(String jobType, JobInstanceResponse jobInstance) {
+        var reason = jobInstance.failureMessage();
+        return jobType + " job ended with status: " + jobInstance.getStatus() + (reason != null ? " (" + reason + ")" : "");
     }
 
     private JobInstanceResponse pollStatus(RunContext runContext, HttpConfiguration httpConfiguration, String locationUrl, String token) throws Exception {
