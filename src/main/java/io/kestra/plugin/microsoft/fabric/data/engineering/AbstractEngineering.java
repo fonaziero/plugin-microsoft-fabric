@@ -23,6 +23,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -114,11 +115,10 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         return bearerToken(runContext);
     }
 
-    /** Renders a required property and names it in the error when it is missing or blank. */
     protected static String renderRequired(RunContext runContext, Property<String> property, String name) throws IllegalVariableEvaluationException {
         return runContext.render(property).as(String.class)
             .filter(value -> !value.isBlank())
-            .orElseThrow(() -> new IllegalArgumentException("'" + name + "' is required but is missing or rendered empty"));
+            .orElseThrow(() -> new IllegalArgumentException("'%s' is required but is missing or rendered empty.".formatted(name)));
     }
 
     @Override
@@ -171,7 +171,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
             var response = client.request(HttpRequest.builder()
                 .uri(URI.create(jobInstanceUrl + "/cancel"))
                 .method("POST")
-                .addHeader("Authorization", "Bearer " + token.get())
+                .addHeader("Authorization", "Bearer %s".formatted(token.get()))
                 .build(), String.class);
 
             int status = response.getStatus().getCode();
@@ -196,14 +196,14 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     }
 
     protected String jobInstancesUrl(String workspaceId, String itemId) {
-        return fabricApiBase() + "/workspaces/" + workspaceId + "/items/" + itemId + "/jobs/instances";
+        return "%s/workspaces/%s/items/%s/jobs/instances".formatted(fabricApiBase(), workspaceId, itemId);
     }
 
     protected boolean isCancelled() {
         return isCancelled.get();
     }
 
-    /** Makes a kill or a worker shutdown cancel this job instance, dispatching a kill that landed earlier. */
+    // A kill or a worker shutdown cancels this job instance, including a kill that landed earlier.
     protected void cancelJobOnKill(RunContext runContext, HttpConfiguration httpConfiguration, String jobInstanceUrl, String jobInstanceId, AtomicReference<String> token) {
         killable.set(() -> cancelJobInstance(runContext, httpConfiguration, jobInstanceUrl, jobInstanceId, token));
         if (isCancelled.get()) {
@@ -211,7 +211,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         }
     }
 
-    /** Polls until {@code Completed} or one of {@link #TERMINAL_FAILED}; throws on timeout and on kill. */
+    // Polls until Completed or one of TERMINAL_FAILED, and throws on timeout and on kill.
     protected JobInstanceResponse pollUntilTerminal(
         RunContext runContext,
         HttpConfiguration httpConfiguration,
@@ -243,7 +243,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
                 return jobInstance;
             }
             if (Instant.now().isAfter(deadline)) {
-                throw new TimeoutException(jobType + " job '" + jobInstanceId + "' did not complete within " + timeout + "; last status: " + status);
+                throw new TimeoutException("%s job '%s' did not complete within %s. Last status: %s.".formatted(jobType, jobInstanceId, timeout, status));
             }
 
             awaitCancellable(pollFrequency);
@@ -252,7 +252,9 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
 
     protected static String failureMessage(String jobType, JobInstanceResponse jobInstance) {
         var reason = jobInstance.failureReasonText();
-        return jobType + " job ended with status: " + jobInstance.getStatus() + (reason != null ? " (" + reason + ")" : "");
+        return reason != null
+            ? "%s job ended with status: %s (%s)".formatted(jobType, jobInstance.getStatus(), reason)
+            : "%s job ended with status: %s".formatted(jobType, jobInstance.getStatus());
     }
 
     private JobInstanceResponse pollStatus(RunContext runContext, HttpConfiguration httpConfiguration, String locationUrl, AtomicReference<String> token) throws Exception {
@@ -269,7 +271,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
 
                 int status = response.getStatus().getCode();
                 if (status == 429) {
-                    var delay = throttledDelay(response);
+                    var delay = throttledDelay(response.getHeaders().firstValue("Retry-After"));
                     runContext.logger().debug("Fabric throttled job status polling; retrying in {}", delay);
                     awaitCancellable(delay);
                     if (isCancelled.get()) {
@@ -277,10 +279,17 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
                     }
                     continue;
                 }
-                if (status != 200) {
-                    throw new IllegalStateException("Status poll failed with HTTP " + status + ": " + response.getBody());
+                if (status == 404) {
+                    throw new IllegalStateException("Fabric job instance not found (HTTP 404) at %s. Check workspaceId, itemId and jobInstanceId.".formatted(locationUrl));
                 }
-                return mapper.readValue(response.getBody(), JobInstanceResponse.class);
+                if (status != 200) {
+                    throw new IllegalStateException("Status poll failed with HTTP %d: %s".formatted(status, response.getBody()));
+                }
+                var body = response.getBody();
+                if (body == null || body.isBlank()) {
+                    throw new IllegalStateException("The Fabric job instance API returned an empty response for %s.".formatted(locationUrl));
+                }
+                return mapper.readValue(body, JobInstanceResponse.class);
             }
         }
     }
@@ -289,16 +298,18 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         return client.request(HttpRequest.builder()
             .uri(URI.create(locationUrl))
             .method("GET")
-            .addHeader("Authorization", "Bearer " + token)
+            .addHeader("Authorization", "Bearer %s".formatted(token))
             .build(), String.class);
     }
 
-    /** Waits as long as the Retry-After header asks, in seconds, up to five minutes; 30 seconds without it. */
-    private static Duration throttledDelay(HttpResponse<String> response) {
-        return response.getHeaders().firstValue("Retry-After")
+    // Retry-After in seconds, between 1 second and 5 minutes. A missing or HTTP-date value waits 30 seconds.
+    static Duration throttledDelay(Optional<String> retryAfter) {
+        return retryAfter
             .map(String::strip)
             .filter(value -> value.matches("\\d+"))
-            .map(value -> Duration.ofSeconds(Math.min(Long.parseLong(value), MAX_THROTTLED_BACKOFF.toSeconds())))
+            .map(value -> value.length() > 6
+                ? MAX_THROTTLED_BACKOFF
+                : Duration.ofSeconds(Math.clamp(Long.parseLong(value), 1L, MAX_THROTTLED_BACKOFF.toSeconds())))
             .orElse(THROTTLED_BACKOFF);
     }
 
@@ -320,7 +331,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
             }
             if (failureReason.getMessage() != null) {
                 return failureReason.getErrorCode() != null
-                    ? failureReason.getErrorCode() + ": " + failureReason.getMessage()
+                    ? "%s: %s".formatted(failureReason.getErrorCode(), failureReason.getMessage())
                     : failureReason.getMessage();
             }
             return failureReason.getErrorCode();

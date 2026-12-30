@@ -108,12 +108,12 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
         var rCancelOnKill = runContext.render(cancelOnKill).as(Boolean.class).orElse(Boolean.FALSE);
 
         if (isCancelled()) {
-            throw new KilledException("Task was killed before waiting for job instance '" + rJobInstanceId + "'");
+            throw new KilledException("Task was killed before waiting for job instance '%s'.".formatted(rJobInstanceId));
         }
 
         var httpConfiguration = httpConfiguration(runContext);
         var token = new AtomicReference<>(resolveToken(runContext));
-        var jobInstanceUrl = jobInstancesUrl(rWorkspaceId, rItemId) + "/" + rJobInstanceId;
+        var jobInstanceUrl = "%s/%s".formatted(jobInstancesUrl(rWorkspaceId, rItemId), rJobInstanceId);
 
         runContext.logger().info("Waiting for Fabric job instance '{}' of item '{}' in workspace '{}'", rJobInstanceId, rItemId, rWorkspaceId);
 
@@ -141,10 +141,12 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
     @Builder
     @Getter
     public static class Output implements io.kestra.core.models.tasks.Output {
-        @Schema(title = "Job instance ID", description = "ID of the job instance that was awaited")
+        @Schema(title = "Job instance ID", description = """
+            ID of the job instance that was awaited.""")
         private final String jobInstanceId;
 
-        @Schema(title = "Final status", description = "Terminal status of the job instance")
+        @Schema(title = "Final status", description = """
+            Terminal status of the job instance.""")
         private final String status;
 
         @Schema(
@@ -156,10 +158,12 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
         )
         private final String failureReason;
 
-        @Schema(title = "Start time (UTC)", description = "Start time of the job instance as returned by the Fabric API")
+        @Schema(title = "Start time (UTC)", description = """
+            Start time of the job instance as returned by the Fabric API.""")
         private final String startTimeUtc;
 
-        @Schema(title = "End time (UTC)", description = "End time of the job instance as returned by the Fabric API")
+        @Schema(title = "End time (UTC)", description = """
+            End time of the job instance as returned by the Fabric API.""")
         private final String endTimeUtc;
     }
 }

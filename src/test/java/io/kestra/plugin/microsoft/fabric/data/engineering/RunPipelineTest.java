@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @KestraTest
 class RunPipelineTest {
@@ -109,6 +110,31 @@ class RunPipelineTest {
         assertThat(output, notNullValue());
         assertThat(output.getStatus(), is("Running"));
         wireMock.verify(0, getRequestedFor(urlEqualTo(pollPath)));
+    }
+
+    @Test
+    void rejectedSubmit_failsWithoutPolling() {
+        var workspaceId = UUID.randomUUID().toString();
+        var pipelineId = UUID.randomUUID().toString();
+        var jobPath = "/v1/workspaces/%s/items/%s/jobs/instances".formatted(workspaceId, pipelineId);
+
+        wireMock.stubFor(post(urlPathEqualTo(jobPath))
+            .willReturn(aResponse().withStatus(403).withBody("{\"errorCode\":\"InsufficientPrivileges\"}")));
+
+        var task = TestableRunPipeline.builder()
+            .id(UUID.randomUUID().toString())
+            .type(RunPipeline.class.getName())
+            .workspaceId(Property.ofValue(workspaceId))
+            .pipelineId(Property.ofValue(pipelineId))
+            .fabricApiBaseOverride("http://localhost:%d/v1".formatted(wireMock.port()))
+            .fakeToken("test-token")
+            .build();
+
+        var error = assertThrows(IllegalStateException.class, () -> task.run(runContextFactory.of()));
+
+        assertThat(error.getMessage(), containsString("HTTP 403"));
+        assertThat(error.getMessage(), containsString("InsufficientPrivileges"));
+        wireMock.verify(1, postRequestedFor(urlPathEqualTo(jobPath)));
     }
 
     @Test

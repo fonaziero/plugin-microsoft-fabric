@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -52,7 +53,7 @@ class WaitForJobTest {
 
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
             .inScenario(ids.jobInstanceId).whenScenarioStateIs(Scenario.STARTED)
-            .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"InProgress\"}"))
+            .willReturn(okJson(jobJson(ids, "InProgress")))
             .willSetStateTo("done"));
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
             .inScenario(ids.jobInstanceId).whenScenarioStateIs("done")
@@ -97,7 +98,7 @@ class WaitForJobTest {
         var ids = new Ids();
 
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
-            .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"Cancelled\"}")));
+            .willReturn(okJson(jobJson(ids, "Cancelled"))));
 
         var error = assertThrows(RunnableTaskException.class, () -> task(ids, false).run(runContextFactory.of()));
 
@@ -121,7 +122,7 @@ class WaitForJobTest {
             .willSetStateTo("done"));
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
             .inScenario(ids.jobInstanceId).whenScenarioStateIs("done")
-            .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"Completed\"}")));
+            .willReturn(okJson(jobJson(ids, "Completed"))));
 
         var output = task(ids, false).run(runContextFactory.of());
 
@@ -138,7 +139,7 @@ class WaitForJobTest {
             .willReturn(aResponse().withStatus(401)));
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
             .withHeader("Authorization", equalTo("Bearer fresh-token"))
-            .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"Completed\"}")));
+            .willReturn(okJson(jobJson(ids, "Completed"))));
 
         var task = taskBuilder(ids, false).refreshedToken("fresh-token").build();
         var output = task.run(runContextFactory.of());
@@ -170,7 +171,7 @@ class WaitForJobTest {
         var error = assertThrows(IllegalArgumentException.class, () -> task.run(runContextFactory.of()));
 
         assertThat(error.getMessage(), containsString("jobInstanceId"));
-        wireMock.verify(0, getRequestedFor(urlPathMatching(ids.jobsPath() + ".*")));
+        wireMock.verify(0, getRequestedFor(urlPathMatching("%s.*".formatted(ids.jobsPath()))));
     }
 
     @Test
@@ -178,7 +179,7 @@ class WaitForJobTest {
         var ids = new Ids();
 
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
-            .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"InProgress\"}")));
+            .willReturn(okJson(jobJson(ids, "InProgress"))));
 
         var task = TestableWaitForJob.builder()
             .id(UUID.randomUUID().toString())
@@ -209,7 +210,7 @@ class WaitForJobTest {
         assertThat(failure.error().get(), instanceOf(KilledException.class));
         // give a background cancel, if any, the time to land
         Thread.sleep(500);
-        wireMock.verify(0, postRequestedFor(urlEqualTo(ids.pollPath() + "/cancel")));
+        wireMock.verify(0, postRequestedFor(urlEqualTo(ids.cancelPath())));
     }
 
     @Test
@@ -225,6 +226,39 @@ class WaitForJobTest {
         assertThat(failure.done().await(10, TimeUnit.SECONDS), is(true));
         assertThat(failure.error().get(), instanceOf(KilledException.class));
         awaitCancelRequest(ids);
+    }
+
+    @Test
+    void unknownJobInstance_namesTheIdsToCheck() {
+        var ids = new Ids();
+
+        wireMock.stubFor(get(urlEqualTo(ids.pollPath())).willReturn(aResponse().withStatus(404)));
+
+        var error = assertThrows(IllegalStateException.class, () -> task(ids, false).run(runContextFactory.of()));
+
+        assertThat(error.getMessage(), containsString("HTTP 404"));
+        assertThat(error.getMessage(), containsString("Check workspaceId, itemId and jobInstanceId"));
+    }
+
+    @Test
+    void emptyStatusBody_failsWithAClearMessage() {
+        var ids = new Ids();
+
+        wireMock.stubFor(get(urlEqualTo(ids.pollPath())).willReturn(aResponse().withStatus(200)));
+
+        var error = assertThrows(IllegalStateException.class, () -> task(ids, false).run(runContextFactory.of()));
+
+        assertThat(error.getMessage(), containsString("empty response"));
+    }
+
+    @Test
+    void retryAfter_isBoundedAndDefaultsToThirtySeconds() {
+        assertThat(AbstractEngineering.throttledDelay(Optional.of("7")), is(Duration.ofSeconds(7)));
+        assertThat(AbstractEngineering.throttledDelay(Optional.of("0")), is(Duration.ofSeconds(1)));
+        assertThat(AbstractEngineering.throttledDelay(Optional.of("600")), is(Duration.ofMinutes(5)));
+        assertThat(AbstractEngineering.throttledDelay(Optional.of("99999999999999999999")), is(Duration.ofMinutes(5)));
+        assertThat(AbstractEngineering.throttledDelay(Optional.of("Wed, 21 Oct 2026 07:28:00 GMT")), is(Duration.ofSeconds(30)));
+        assertThat(AbstractEngineering.throttledDelay(Optional.empty()), is(Duration.ofSeconds(30)));
     }
 
     @Test
@@ -257,19 +291,24 @@ class WaitForJobTest {
             .fakeToken("test-token");
     }
 
+    private static String jobJson(Ids ids, String status) {
+        return """
+            {"id":"%s","status":"%s"}""".formatted(ids.jobInstanceId, status);
+    }
+
     private static String apiBase() {
-        return "http://localhost:" + wireMock.port() + "/v1";
+        return "http://localhost:%d/v1".formatted(wireMock.port());
     }
 
     private static void stubRunningJob(Ids ids) {
         // never terminal, so only a kill can end the poll loop
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
-            .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"InProgress\"}")));
-        wireMock.stubFor(post(urlEqualTo(ids.pollPath() + "/cancel"))
+            .willReturn(okJson(jobJson(ids, "InProgress"))));
+        wireMock.stubFor(post(urlEqualTo(ids.cancelPath()))
             .willReturn(aResponse().withStatus(202)));
     }
 
-    /** Runs the task on its own thread and returns once it has polled at least once, so a kill lands mid-poll. */
+    // Runs the task on its own thread and returns once it has polled, so a kill lands mid-poll.
     private TaskFailure runUntilPolling(TestableWaitForJob task, Ids ids) throws Exception {
         var runContext = runContextFactory.of();
         var done = new CountDownLatch(1);
@@ -301,10 +340,10 @@ class WaitForJobTest {
         }
     }
 
-    /** The cancel request is dispatched off the lifecycle thread, so it can land after run() has already failed. */
+    // The cancel request is dispatched off the lifecycle thread, so it can land after run() has failed.
     private static void awaitCancelRequest(Ids ids) throws InterruptedException {
         var deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
-        while (wireMock.findAll(postRequestedFor(urlEqualTo(ids.pollPath() + "/cancel"))).isEmpty()) {
+        while (wireMock.findAll(postRequestedFor(urlEqualTo(ids.cancelPath()))).isEmpty()) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError("no cancel request reached the Fabric API");
             }
@@ -320,11 +359,15 @@ class WaitForJobTest {
         final String jobInstanceId = UUID.randomUUID().toString();
 
         String jobsPath() {
-            return "/v1/workspaces/" + workspaceId + "/items/" + itemId + "/jobs/instances";
+            return "/v1/workspaces/%s/items/%s/jobs/instances".formatted(workspaceId, itemId);
         }
 
         String pollPath() {
-            return jobsPath() + "/" + jobInstanceId;
+            return "%s/%s".formatted(jobsPath(), jobInstanceId);
+        }
+
+        String cancelPath() {
+            return "%s/cancel".formatted(pollPath());
         }
     }
 }

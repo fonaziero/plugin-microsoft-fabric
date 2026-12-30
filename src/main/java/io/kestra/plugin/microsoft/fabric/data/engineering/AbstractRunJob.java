@@ -16,7 +16,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Base class of the tasks that submit a Fabric job, with its parameters and whether to wait for it. */
 @SuperBuilder
 @ToString
 @EqualsAndHashCode
@@ -24,12 +23,14 @@ import java.util.concurrent.atomic.AtomicReference;
 @NoArgsConstructor
 abstract class AbstractRunJob extends AbstractEngineering {
 
-    @Schema(title = "Execution parameters", description = "Key/value parameters passed to the job execution")
+    @Schema(title = "Execution parameters", description = """
+        Key/value parameters passed to the job execution.""")
     @Builder.Default
     @PluginProperty(group = "main")
     protected Property<Map<String, Object>> parameters = Property.ofValue(new HashMap<>());
 
-    @Schema(title = "Wait for completion", description = "Poll until the job reaches a terminal state; returns the job instance ID immediately when false")
+    @Schema(title = "Wait for completion", description = """
+        Poll until the job reaches a terminal state. When false, returns the job instance ID immediately.""")
     @Builder.Default
     @PluginProperty(group = "execution")
     protected Property<Boolean> wait = Property.ofValue(Boolean.TRUE);
@@ -37,20 +38,20 @@ abstract class AbstractRunJob extends AbstractEngineering {
     protected JobResult submitAndWait(RunContext runContext, String itemId, String jobType) throws Exception {
         var logger = runContext.logger();
 
-        var rWorkspaceId = runContext.render(workspaceId).as(String.class).orElseThrow();
+        var rWorkspaceId = renderRequired(runContext, workspaceId, "workspaceId");
         var rParameters = runContext.render(parameters).asMap(String.class, Object.class);
         var rWait = runContext.render(wait).as(Boolean.class).orElse(Boolean.TRUE);
         var rPollFrequency = runContext.render(pollFrequency).as(Duration.class).orElse(Duration.ofSeconds(5));
         var rTimeout = runContext.render(timeout).as(Duration.class).orElse(Duration.ofHours(1));
 
         if (isCancelled()) {
-            throw new KilledException("Task was killed before the " + jobType + " job was submitted");
+            throw new KilledException("Task was killed before the %s job was submitted.".formatted(jobType));
         }
 
         var httpConfiguration = httpConfiguration(runContext);
 
         var token = new AtomicReference<>(resolveToken(runContext));
-        var startUrl = URI.create(jobInstancesUrl(rWorkspaceId, itemId) + "?jobType=" + jobType);
+        var startUrl = URI.create("%s?jobType=%s".formatted(jobInstancesUrl(rWorkspaceId, itemId), jobType));
 
         var body = Map.of("executionData", Map.of("parameters", rParameters));
 
@@ -59,14 +60,14 @@ abstract class AbstractRunJob extends AbstractEngineering {
             var request = HttpRequest.builder()
                 .uri(startUrl)
                 .method("POST")
-                .addHeader("Authorization", "Bearer " + token.get())
+                .addHeader("Authorization", "Bearer %s".formatted(token.get()))
                 .body(HttpRequest.JsonRequestBody.builder().content(body).build())
                 .build();
 
             var response = client.request(request, String.class);
             int status = response.getStatus().getCode();
             if (status != 202) {
-                throw new RuntimeException("Job submit failed with HTTP " + status + ": " + response.getBody());
+                throw new IllegalStateException("Job submit failed with HTTP %d: %s".formatted(status, response.getBody()));
             }
 
             locationHeader = response.getHeaders().firstValue("Location").orElse(null);
@@ -85,7 +86,7 @@ abstract class AbstractRunJob extends AbstractEngineering {
 
         cancelJobOnKill(runContext, httpConfiguration, locationHeader, jobInstanceId, token);
         if (isCancelled()) {
-            throw new KilledException(jobType + " job '" + jobInstanceId + "' was killed before completion");
+            throw new KilledException("%s job '%s' was killed before completion.".formatted(jobType, jobInstanceId));
         }
 
         var jobInstance = pollUntilTerminal(runContext, httpConfiguration, locationHeader, jobInstanceId, jobType, token, rPollFrequency, rTimeout);

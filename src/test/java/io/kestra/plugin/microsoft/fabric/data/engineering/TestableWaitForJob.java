@@ -9,7 +9,6 @@ import lombok.experimental.SuperBuilder;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Test subclass with a fake token and a WireMock base URL instead of Azure AD and the real Fabric API. */
 @SuperBuilder
 @Getter
 @NoArgsConstructor
@@ -17,7 +16,7 @@ public class TestableWaitForJob extends WaitForJob {
 
     private String fabricApiBaseOverride;
     private String fakeToken;
-    /** Returned by every call after the first, to check that a 401 refreshes the token. */
+    // Returned by every token request after the first, to check that a 401 refreshes the token.
     private String refreshedToken;
 
     @JsonIgnore
