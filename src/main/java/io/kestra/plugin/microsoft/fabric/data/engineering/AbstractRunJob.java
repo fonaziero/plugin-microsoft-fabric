@@ -14,10 +14,9 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
-/**
- * Base class of the tasks that submit a Fabric job: they can pass parameters and choose whether to wait for it.
- */
+/** Base class of the tasks that submit a Fabric job, with its parameters and whether to wait for it. */
 @SuperBuilder
 @ToString
 @EqualsAndHashCode
@@ -50,7 +49,7 @@ abstract class AbstractRunJob extends AbstractEngineering {
 
         var httpConfiguration = httpConfiguration(runContext);
 
-        var token = resolveToken(runContext);
+        var token = new AtomicReference<>(resolveToken(runContext));
         var startUrl = URI.create(jobInstancesUrl(rWorkspaceId, itemId) + "?jobType=" + jobType);
 
         var body = Map.of("executionData", Map.of("parameters", rParameters));
@@ -60,7 +59,7 @@ abstract class AbstractRunJob extends AbstractEngineering {
             var request = HttpRequest.builder()
                 .uri(startUrl)
                 .method("POST")
-                .addHeader("Authorization", "Bearer " + token)
+                .addHeader("Authorization", "Bearer " + token.get())
                 .body(HttpRequest.JsonRequestBody.builder().content(body).build())
                 .build();
 

@@ -14,6 +14,7 @@ import lombok.*;
 import lombok.experimental.SuperBuilder;
 
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 
 @SuperBuilder
 @ToString
@@ -49,10 +50,6 @@ import java.time.Duration;
                     jobInstanceId: "{{ outputs.run_notebook.jobInstanceId }}"
                     pollFrequency: PT30S
                     timeout: PT10H
-                    retry:
-                      type: constant
-                      interval: PT1M
-                      maxAttempts: 3
                 """
         )
     }
@@ -62,7 +59,7 @@ import java.time.Duration;
     description = """
         Polls a job instance that already exists, for example one started by `RunNotebook`, `RunPipeline` or `RunSparkJob` \
         with `wait: false`, until it reaches a terminal state. Succeeds on `Completed`, fails on `Failed`, `Cancelled` or \
-        `Deduped`, and backs off when the API answers HTTP 429.
+        `Deduped`. It backs off when the API answers HTTP 429, and refreshes the access token once when a poll gets HTTP 401.
         The task never submits a job, so it is safe to retry or restart. By default a kill or a worker shutdown only stops \
         the polling and leaves the Fabric job running; set `cancelOnKill: true` to cancel the job as well.
         Defaults: pollFrequency=PT5S, timeout=PT1H.
@@ -70,19 +67,32 @@ import java.time.Duration;
 )
 public class WaitForJob extends AbstractEngineering implements RunnableTask<WaitForJob.Output> {
 
-    @Schema(title = "Item ID", description = "Microsoft Fabric item GUID (notebook, pipeline or Spark job definition) that the job instance belongs to")
+    @Schema(
+        title = "Item ID",
+        description = """
+            Microsoft Fabric item GUID (notebook, pipeline or Spark job definition) that the job instance belongs to.
+            """
+    )
     @NotNull
     @PluginProperty(group = "main")
     private Property<String> itemId;
 
-    @Schema(title = "Job instance ID", description = "ID of the existing job instance to wait for, for example `{{ outputs.run_notebook.jobInstanceId }}`")
+    @Schema(
+        title = "Job instance ID",
+        description = """
+            ID of the existing job instance to wait for, for example `{{ outputs.run_notebook.jobInstanceId }}`.
+            """
+    )
     @NotNull
     @PluginProperty(group = "main")
     private Property<String> jobInstanceId;
 
     @Schema(
         title = "Cancel the job on kill",
-        description = "When true, killing the task or shutting down the worker also cancels the Fabric job instance. Defaults to false, because the job is usually owned by another task."
+        description = """
+            When true, killing the task or shutting down the worker also cancels the Fabric job instance.
+            Defaults to false, because the job is usually owned by another task.
+            """
     )
     @Builder.Default
     @PluginProperty(group = "execution")
@@ -90,9 +100,9 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
 
     @Override
     public Output run(RunContext runContext) throws Exception {
-        var rWorkspaceId = runContext.render(workspaceId).as(String.class).orElseThrow();
-        var rItemId = runContext.render(itemId).as(String.class).orElseThrow();
-        var rJobInstanceId = runContext.render(jobInstanceId).as(String.class).orElseThrow();
+        var rWorkspaceId = renderRequired(runContext, workspaceId, "workspaceId");
+        var rItemId = renderRequired(runContext, itemId, "itemId");
+        var rJobInstanceId = renderRequired(runContext, jobInstanceId, "jobInstanceId");
         var rPollFrequency = runContext.render(pollFrequency).as(Duration.class).orElse(Duration.ofSeconds(5));
         var rTimeout = runContext.render(timeout).as(Duration.class).orElse(Duration.ofHours(1));
         var rCancelOnKill = runContext.render(cancelOnKill).as(Boolean.class).orElse(Boolean.FALSE);
@@ -102,7 +112,7 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
         }
 
         var httpConfiguration = httpConfiguration(runContext);
-        var token = resolveToken(runContext);
+        var token = new AtomicReference<>(resolveToken(runContext));
         var jobInstanceUrl = jobInstancesUrl(rWorkspaceId, rItemId) + "/" + rJobInstanceId;
 
         runContext.logger().info("Waiting for Fabric job instance '{}' of item '{}' in workspace '{}'", rJobInstanceId, rItemId, rWorkspaceId);
@@ -116,7 +126,7 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
         var output = Output.builder()
             .jobInstanceId(rJobInstanceId)
             .status(jobInstance.getStatus())
-            .failureReason(jobInstance.failureMessage())
+            .failureReason(jobInstance.failureReasonText())
             .startTimeUtc(jobInstance.getStartTimeUtc())
             .endTimeUtc(jobInstance.getEndTimeUtc())
             .build();
@@ -139,7 +149,10 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
 
         @Schema(
             title = "Failure reason",
-            description = "Error code and message that Fabric returned for a `Failed`, `Cancelled` or `Deduped` job; null when the job completed. The task fails in those states, and this output stays on the failed task run."
+            description = """
+                Error code and message that Fabric returned for a `Failed`, `Cancelled` or `Deduped` job; null when the job completed.
+                The task fails in those states, and this output stays on the failed task run.
+                """
         )
         private final String failureReason;
 

@@ -108,11 +108,15 @@ class WaitForJobTest {
     }
 
     @Test
-    void throttledPoll_doesNotFailTheTask() throws Exception {
+    void twoThrottledPollsInARow_doNotFailTheTask() throws Exception {
         var ids = new Ids();
 
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
             .inScenario(ids.jobInstanceId).whenScenarioStateIs(Scenario.STARTED)
+            .willReturn(aResponse().withStatus(429).withHeader("Retry-After", "1"))
+            .willSetStateTo("throttled again"));
+        wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
+            .inScenario(ids.jobInstanceId).whenScenarioStateIs("throttled again")
             .willReturn(aResponse().withStatus(429).withHeader("Retry-After", "1"))
             .willSetStateTo("done"));
         wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
@@ -122,7 +126,51 @@ class WaitForJobTest {
         var output = task(ids, false).run(runContextFactory.of());
 
         assertThat(output.getStatus(), is("Completed"));
+        wireMock.verify(3, getRequestedFor(urlEqualTo(ids.pollPath())));
+    }
+
+    @Test
+    void expiredToken_isRefreshedOnce() throws Exception {
+        var ids = new Ids();
+
+        wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
+            .withHeader("Authorization", equalTo("Bearer test-token"))
+            .willReturn(aResponse().withStatus(401)));
+        wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
+            .withHeader("Authorization", equalTo("Bearer fresh-token"))
+            .willReturn(okJson("{\"id\":\"" + ids.jobInstanceId + "\",\"status\":\"Completed\"}")));
+
+        var task = taskBuilder(ids, false).refreshedToken("fresh-token").build();
+        var output = task.run(runContextFactory.of());
+
+        assertThat(output.getStatus(), is("Completed"));
+        wireMock.verify(1, getRequestedFor(urlEqualTo(ids.pollPath())).withHeader("Authorization", equalTo("Bearer test-token")));
+        wireMock.verify(1, getRequestedFor(urlEqualTo(ids.pollPath())).withHeader("Authorization", equalTo("Bearer fresh-token")));
+    }
+
+    @Test
+    void stillUnauthorizedAfterTheRefresh_failsWithTheStatus() {
+        var ids = new Ids();
+
+        wireMock.stubFor(get(urlEqualTo(ids.pollPath()))
+            .willReturn(aResponse().withStatus(401).withBody("token rejected")));
+
+        var task = taskBuilder(ids, false).refreshedToken("fresh-token").build();
+        var error = assertThrows(IllegalStateException.class, () -> task.run(runContextFactory.of()));
+
+        assertThat(error.getMessage(), containsString("HTTP 401"));
         wireMock.verify(2, getRequestedFor(urlEqualTo(ids.pollPath())));
+    }
+
+    @Test
+    void emptyJobInstanceId_namesTheProperty() {
+        var ids = new Ids();
+
+        var task = taskBuilder(ids, false).jobInstanceId(Property.ofValue("")).build();
+        var error = assertThrows(IllegalArgumentException.class, () -> task.run(runContextFactory.of()));
+
+        assertThat(error.getMessage(), containsString("jobInstanceId"));
+        wireMock.verify(0, getRequestedFor(urlPathMatching(ids.jobsPath() + ".*")));
     }
 
     @Test
@@ -192,6 +240,10 @@ class WaitForJobTest {
     }
 
     private TestableWaitForJob task(Ids ids, boolean cancelOnKill) {
+        return taskBuilder(ids, cancelOnKill).build();
+    }
+
+    private TestableWaitForJob.TestableWaitForJobBuilder<?, ?> taskBuilder(Ids ids, boolean cancelOnKill) {
         return TestableWaitForJob.builder()
             .id(UUID.randomUUID().toString())
             .type(WaitForJob.class.getName())
@@ -202,8 +254,7 @@ class WaitForJobTest {
             .pollFrequency(Property.ofValue(Duration.ofMillis(100)))
             .timeout(Property.ofValue(Duration.ofSeconds(30)))
             .fabricApiBaseOverride(apiBase())
-            .fakeToken("test-token")
-            .build();
+            .fakeToken("test-token");
     }
 
     private static String apiBase() {

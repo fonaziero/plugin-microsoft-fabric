@@ -2,8 +2,10 @@ package io.kestra.plugin.microsoft.fabric.data.engineering;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.exceptions.KilledException;
 import io.kestra.core.http.HttpRequest;
+import io.kestra.core.http.HttpResponse;
 import io.kestra.core.http.client.HttpClient;
 import io.kestra.core.http.client.configurations.HttpConfiguration;
 import io.kestra.core.models.WorkerJobLifecycle;
@@ -41,6 +43,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
 
     private static final String FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1";
     private static final Duration THROTTLED_BACKOFF = Duration.ofSeconds(30);
+    private static final Duration MAX_THROTTLED_BACKOFF = Duration.ofMinutes(5);
     static final String STATUS_SUCCEEDED = "Completed";
     static final List<String> TERMINAL_FAILED = List.of("Failed", "Cancelled", "Deduped");
 
@@ -95,7 +98,8 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     }
 
     protected HttpConfiguration httpConfiguration(RunContext runContext) throws Exception {
-        var builder = HttpConfiguration.builder();
+        // allowFailed hands 4xx responses (401, 429) to the tasks, which check every status code themselves.
+        var builder = HttpConfiguration.builder().allowFailed(Property.ofValue(true));
         var rProxy = renderProxy(runContext);
         if (rProxy.isPresent()) {
             if (rProxy.get().type() == Proxy.Type.SOCKS) {
@@ -108,6 +112,13 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
 
     protected String resolveToken(RunContext runContext) throws Exception {
         return bearerToken(runContext);
+    }
+
+    /** Renders a required property and names it in the error when it is missing or blank. */
+    protected static String renderRequired(RunContext runContext, Property<String> property, String name) throws IllegalVariableEvaluationException {
+        return runContext.render(property).as(String.class)
+            .filter(value -> !value.isBlank())
+            .orElseThrow(() -> new IllegalArgumentException("'" + name + "' is required but is missing or rendered empty"));
     }
 
     @Override
@@ -154,13 +165,13 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         }
     }
 
-    private void cancelJobInstance(RunContext runContext, HttpConfiguration httpConfiguration, String jobInstanceUrl, String jobInstanceId, String token) {
+    private void cancelJobInstance(RunContext runContext, HttpConfiguration httpConfiguration, String jobInstanceUrl, String jobInstanceId, AtomicReference<String> token) {
         var logger = runContext.logger();
         try (var client = HttpClient.builder().runContext(runContext).configuration(httpConfiguration).build()) {
             var response = client.request(HttpRequest.builder()
                 .uri(URI.create(jobInstanceUrl + "/cancel"))
                 .method("POST")
-                .addHeader("Authorization", "Bearer " + token)
+                .addHeader("Authorization", "Bearer " + token.get())
                 .build(), String.class);
 
             int status = response.getStatus().getCode();
@@ -192,29 +203,22 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         return isCancelled.get();
     }
 
-    /**
-     * Makes a kill or a worker shutdown cancel this job instance in Fabric. A kill that landed before this call found
-     * nothing to cancel, so it is dispatched here.
-     */
-    protected void cancelJobOnKill(RunContext runContext, HttpConfiguration httpConfiguration, String jobInstanceUrl, String jobInstanceId, String token) {
+    /** Makes a kill or a worker shutdown cancel this job instance, dispatching a kill that landed earlier. */
+    protected void cancelJobOnKill(RunContext runContext, HttpConfiguration httpConfiguration, String jobInstanceUrl, String jobInstanceId, AtomicReference<String> token) {
         killable.set(() -> cancelJobInstance(runContext, httpConfiguration, jobInstanceUrl, jobInstanceId, token));
         if (isCancelled.get()) {
             dispatchRemoteCancel();
         }
     }
 
-    /**
-     * Polls a job instance until it reaches a terminal state and returns it: {@code Completed}, or one of
-     * {@link #TERMINAL_FAILED}, which the caller reports with {@link #failureMessage}. Throws on timeout and when the
-     * task is killed.
-     */
+    /** Polls until {@code Completed} or one of {@link #TERMINAL_FAILED}; throws on timeout and on kill. */
     protected JobInstanceResponse pollUntilTerminal(
         RunContext runContext,
         HttpConfiguration httpConfiguration,
         String jobInstanceUrl,
         String jobInstanceId,
         String jobType,
-        String token,
+        AtomicReference<String> token,
         Duration pollFrequency,
         Duration timeout
     ) throws Exception {
@@ -247,34 +251,55 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     }
 
     protected static String failureMessage(String jobType, JobInstanceResponse jobInstance) {
-        var reason = jobInstance.failureMessage();
+        var reason = jobInstance.failureReasonText();
         return jobType + " job ended with status: " + jobInstance.getStatus() + (reason != null ? " (" + reason + ")" : "");
     }
 
-    private JobInstanceResponse pollStatus(RunContext runContext, HttpConfiguration httpConfiguration, String locationUrl, String token) throws Exception {
+    private JobInstanceResponse pollStatus(RunContext runContext, HttpConfiguration httpConfiguration, String locationUrl, AtomicReference<String> token) throws Exception {
         var mapper = JacksonMapper.ofJson();
         try (var client = HttpClient.builder().runContext(runContext).configuration(httpConfiguration).build()) {
             while (true) {
-                var request = HttpRequest.builder()
-                    .uri(URI.create(locationUrl))
-                    .method("GET")
-                    .addHeader("Authorization", "Bearer " + token)
-                    .build();
+                var response = getJobInstance(client, locationUrl, token.get());
+                if (response.getStatus().getCode() == 401) {
+                    // Tokens expire after 60 to 90 minutes, well within a long wait.
+                    runContext.logger().warn("Fabric job status polling received HTTP 401; refreshing the access token and retrying once");
+                    token.set(resolveToken(runContext));
+                    response = getJobInstance(client, locationUrl, token.get());
+                }
 
-                var response = client.request(request, String.class);
-                if (response.getStatus().getCode() == 429) {
-                    awaitCancellable(THROTTLED_BACKOFF);
+                int status = response.getStatus().getCode();
+                if (status == 429) {
+                    var delay = throttledDelay(response);
+                    runContext.logger().debug("Fabric throttled job status polling; retrying in {}", delay);
+                    awaitCancellable(delay);
                     if (isCancelled.get()) {
                         throw new KilledException("Stopped polling Fabric job instance: throttled, then the task was killed or the worker is shutting down");
                     }
                     continue;
                 }
-                if (response.getStatus().getCode() != 200) {
-                    throw new RuntimeException("Status poll failed with HTTP " + response.getStatus().getCode());
+                if (status != 200) {
+                    throw new IllegalStateException("Status poll failed with HTTP " + status + ": " + response.getBody());
                 }
                 return mapper.readValue(response.getBody(), JobInstanceResponse.class);
             }
         }
+    }
+
+    private static HttpResponse<String> getJobInstance(HttpClient client, String locationUrl, String token) throws Exception {
+        return client.request(HttpRequest.builder()
+            .uri(URI.create(locationUrl))
+            .method("GET")
+            .addHeader("Authorization", "Bearer " + token)
+            .build(), String.class);
+    }
+
+    /** Waits as long as the Retry-After header asks, in seconds, up to five minutes; 30 seconds without it. */
+    private static Duration throttledDelay(HttpResponse<String> response) {
+        return response.getHeaders().firstValue("Retry-After")
+            .map(String::strip)
+            .filter(value -> value.matches("\\d+"))
+            .map(value -> Duration.ofSeconds(Math.min(Long.parseLong(value), MAX_THROTTLED_BACKOFF.toSeconds())))
+            .orElse(THROTTLED_BACKOFF);
     }
 
     record JobResult(String jobInstanceId, String status) {}
@@ -282,7 +307,6 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     @JsonIgnoreProperties(ignoreUnknown = true)
     @Getter
     @NoArgsConstructor
-    @AllArgsConstructor
     static class JobInstanceResponse {
         private String id;
         private String status;
@@ -290,11 +314,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         private String startTimeUtc;
         private String endTimeUtc;
 
-        JobInstanceResponse(String id, String status) {
-            this(id, status, null, null, null);
-        }
-
-        String failureMessage() {
+        String failureReasonText() {
             if (failureReason == null) {
                 return null;
             }
@@ -310,7 +330,6 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     @JsonIgnoreProperties(ignoreUnknown = true)
     @Getter
     @NoArgsConstructor
-    @AllArgsConstructor
     static class FailureReason {
         private String errorCode;
         private String message;
