@@ -54,7 +54,7 @@ public class RunNotebook extends AbstractRunJob implements RunnableTask<RunNoteb
 
     @Override
     public Output run(RunContext runContext) throws Exception {
-        var rNotebookId = runContext.render(notebookId).as(String.class).orElseThrow();
+        var rNotebookId = renderRequired(runContext, notebookId, "notebookId");
         var result = submitAndWait(runContext, rNotebookId, "RunNotebook");
         return Output.builder()
             .jobInstanceId(result.jobInstanceId())

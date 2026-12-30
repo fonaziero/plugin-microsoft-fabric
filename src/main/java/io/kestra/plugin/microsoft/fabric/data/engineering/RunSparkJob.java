@@ -52,7 +52,7 @@ public class RunSparkJob extends AbstractRunJob implements RunnableTask<RunSpark
 
     @Override
     public Output run(RunContext runContext) throws Exception {
-        var rSparkJobDefinitionId = runContext.render(sparkJobDefinitionId).as(String.class).orElseThrow();
+        var rSparkJobDefinitionId = renderRequired(runContext, sparkJobDefinitionId, "sparkJobDefinitionId");
         var result = submitAndWait(runContext, rSparkJobDefinitionId, "sparkjob");
         return Output.builder()
             .jobInstanceId(result.jobInstanceId())

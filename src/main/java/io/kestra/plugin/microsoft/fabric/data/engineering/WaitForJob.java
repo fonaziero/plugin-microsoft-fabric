@@ -14,6 +14,10 @@ import lombok.*;
 import lombok.experimental.SuperBuilder;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.concurrent.atomic.AtomicReference;
 
 @SuperBuilder
@@ -90,7 +94,7 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
     @Schema(
         title = "Cancel the job on kill",
         description = """
-            When true, killing the task or shutting down the worker also cancels the Fabric job instance.
+            When true, killing the task, shutting down the worker or reaching `timeout` also cancels the Fabric job instance.
             Defaults to false, because the job is usually owned by another task.
             """
     )
@@ -103,8 +107,8 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
         var rWorkspaceId = renderRequired(runContext, workspaceId, "workspaceId");
         var rItemId = renderRequired(runContext, itemId, "itemId");
         var rJobInstanceId = renderRequired(runContext, jobInstanceId, "jobInstanceId");
-        var rPollFrequency = runContext.render(pollFrequency).as(Duration.class).orElse(Duration.ofSeconds(5));
-        var rTimeout = runContext.render(timeout).as(Duration.class).orElse(Duration.ofHours(1));
+        var rPollFrequency = runContext.render(pollFrequency).as(Duration.class).orElse(DEFAULT_POLL_FREQUENCY);
+        var rTimeout = runContext.render(timeout).as(Duration.class).orElse(DEFAULT_TIMEOUT);
         var rCancelOnKill = runContext.render(cancelOnKill).as(Boolean.class).orElse(Boolean.FALSE);
 
         if (isCancelled()) {
@@ -127,8 +131,8 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
             .jobInstanceId(rJobInstanceId)
             .status(jobInstance.getStatus())
             .failureReason(jobInstance.failureReasonText())
-            .startTimeUtc(jobInstance.getStartTimeUtc())
-            .endTimeUtc(jobInstance.getEndTimeUtc())
+            .startTimeUtc(parseUtc(jobInstance.getStartTimeUtc()))
+            .endTimeUtc(parseUtc(jobInstance.getEndTimeUtc()))
             .build();
 
         if (TERMINAL_FAILED.contains(jobInstance.getStatus())) {
@@ -136,6 +140,18 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
             throw new RunnableTaskException(failureMessage("Fabric", jobInstance), output);
         }
         return output;
+    }
+
+    // Fabric returns UTC times without an offset, such as 2023-08-22T06:35:00.7812154.
+    static Instant parseUtc(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeParseException e) {
+            return LocalDateTime.parse(value).toInstant(ZoneOffset.UTC);
+        }
     }
 
     @Builder
@@ -159,11 +175,11 @@ public class WaitForJob extends AbstractEngineering implements RunnableTask<Wait
         private final String failureReason;
 
         @Schema(title = "Start time (UTC)", description = """
-            Start time of the job instance as returned by the Fabric API.""")
-        private final String startTimeUtc;
+            Start time of the job instance, in UTC.""")
+        private final Instant startTimeUtc;
 
         @Schema(title = "End time (UTC)", description = """
-            End time of the job instance as returned by the Fabric API.""")
-        private final String endTimeUtc;
+            End time of the job instance, in UTC.""")
+        private final Instant endTimeUtc;
     }
 }

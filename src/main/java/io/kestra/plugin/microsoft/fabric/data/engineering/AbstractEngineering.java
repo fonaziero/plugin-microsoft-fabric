@@ -45,6 +45,8 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     private static final String FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1";
     private static final Duration THROTTLED_BACKOFF = Duration.ofSeconds(30);
     private static final Duration MAX_THROTTLED_BACKOFF = Duration.ofMinutes(5);
+    static final Duration DEFAULT_POLL_FREQUENCY = Duration.ofSeconds(5);
+    static final Duration DEFAULT_TIMEOUT = Duration.ofHours(1);
     static final String STATUS_SUCCEEDED = "Completed";
     static final List<String> TERMINAL_FAILED = List.of("Failed", "Cancelled", "Deduped");
 
@@ -53,15 +55,17 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
     @PluginProperty(group = "main")
     protected Property<String> workspaceId;
 
-    @Schema(title = "Poll frequency", description = "Interval between status checks while waiting for the job")
+    @Schema(title = "Poll frequency", description = """
+        Interval between status checks while waiting for the job. Must be greater than zero.""")
     @Builder.Default
     @PluginProperty(group = "execution")
-    protected Property<Duration> pollFrequency = Property.ofValue(Duration.ofSeconds(5));
+    protected Property<Duration> pollFrequency = Property.ofValue(DEFAULT_POLL_FREQUENCY);
 
-    @Schema(title = "Timeout", description = "Maximum time to wait for completion; throws TimeoutException when exceeded")
+    @Schema(title = "Timeout", description = """
+        Maximum time to wait for the job. Kestra also uses it as the task timeout, so reaching it stops the task the same way a kill does.""")
     @Builder.Default
     @PluginProperty(group = "execution")
-    protected Property<Duration> timeout = Property.ofValue(Duration.ofHours(1));
+    protected Property<Duration> timeout = Property.ofValue(DEFAULT_TIMEOUT);
 
     // Never reset at the start of run(): each retry attempt deserializes a fresh task instance, so a
     // reset would only ever swallow a kill delivered just before run() on this same instance.
@@ -169,7 +173,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         var logger = runContext.logger();
         try (var client = HttpClient.builder().runContext(runContext).configuration(httpConfiguration).build()) {
             var response = client.request(HttpRequest.builder()
-                .uri(URI.create(jobInstanceUrl + "/cancel"))
+                .uri(URI.create("%s/cancel".formatted(jobInstanceUrl)))
                 .method("POST")
                 .addHeader("Authorization", "Bearer %s".formatted(token.get()))
                 .build(), String.class);
@@ -222,13 +226,15 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
         Duration pollFrequency,
         Duration timeout
     ) throws Exception {
+        if (pollFrequency.isZero() || pollFrequency.isNegative()) {
+            throw new IllegalArgumentException("'pollFrequency' must be greater than zero, got %s.".formatted(pollFrequency));
+        }
         var logger = runContext.logger();
         var deadline = Instant.now().plus(timeout);
 
         while (true) {
             if (isCancelled.get()) {
-                throw new KilledException("Stopped polling " + jobType + " job '" + jobInstanceId
-                    + "': the task was killed or the worker is shutting down");
+                throw new KilledException("Stopped polling %s job '%s': the task was killed or the worker is shutting down.".formatted(jobType, jobInstanceId));
             }
 
             var jobInstance = pollStatus(runContext, httpConfiguration, jobInstanceUrl, token);
@@ -269,7 +275,7 @@ abstract class AbstractEngineering extends AbstractFabricConnection implements W
                     response = getJobInstance(client, locationUrl, token.get());
                 }
 
-                int status = response.getStatus().getCode();
+                var status = response.getStatus().getCode();
                 if (status == 429) {
                     var delay = throttledDelay(response.getHeaders().firstValue("Retry-After"));
                     runContext.logger().debug("Fabric throttled job status polling; retrying in {}", delay);

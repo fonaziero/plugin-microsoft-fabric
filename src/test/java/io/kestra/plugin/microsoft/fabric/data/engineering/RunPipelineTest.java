@@ -166,7 +166,7 @@ class RunPipelineTest {
             .fakeToken("test-token")
             .build();
 
-        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> task.run(runContext));
+        assertThrows(RuntimeException.class, () -> task.run(runContext));
     }
 
     @Test
@@ -243,7 +243,7 @@ class RunPipelineTest {
 
         task.kill();
 
-        org.junit.jupiter.api.Assertions.assertThrows(KilledException.class, () -> task.run(runContext));
+        assertThrows(KilledException.class, () -> task.run(runContext));
         wireMock.verify(0, postRequestedFor(urlPathEqualTo(jobPath)));
     }
 

@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -65,8 +66,8 @@ class WaitForJobTest {
 
         assertThat(output.getJobInstanceId(), is(ids.jobInstanceId));
         assertThat(output.getStatus(), is("Completed"));
-        assertThat(output.getStartTimeUtc(), is("2026-12-22T10:00:00Z"));
-        assertThat(output.getEndTimeUtc(), is("2026-12-22T10:05:00Z"));
+        assertThat(output.getStartTimeUtc(), is(Instant.parse("2026-12-22T10:00:00Z")));
+        assertThat(output.getEndTimeUtc(), is(Instant.parse("2026-12-22T10:05:00Z")));
         assertThat(output.getFailureReason(), nullValue());
         wireMock.verify(2, getRequestedFor(urlEqualTo(ids.pollPath()))
             .withHeader("Authorization", equalTo("Bearer test-token")));
@@ -249,6 +250,24 @@ class WaitForJobTest {
         var error = assertThrows(IllegalStateException.class, () -> task(ids, false).run(runContextFactory.of()));
 
         assertThat(error.getMessage(), containsString("empty response"));
+    }
+
+    @Test
+    void fabricTimesWithoutAnOffset_areReadAsUtc() {
+        assertThat(WaitForJob.parseUtc("2023-08-22T06:35:00.7812154"), is(Instant.parse("2023-08-22T06:35:00.7812154Z")));
+        assertThat(WaitForJob.parseUtc("2023-08-22T06:35:00Z"), is(Instant.parse("2023-08-22T06:35:00Z")));
+        assertThat(WaitForJob.parseUtc(null), nullValue());
+    }
+
+    @Test
+    void zeroPollFrequency_isRejectedBeforePolling() {
+        var ids = new Ids();
+
+        var task = taskBuilder(ids, false).pollFrequency(Property.ofValue(Duration.ZERO)).build();
+        var error = assertThrows(IllegalArgumentException.class, () -> task.run(runContextFactory.of()));
+
+        assertThat(error.getMessage(), containsString("pollFrequency"));
+        wireMock.verify(0, getRequestedFor(urlEqualTo(ids.pollPath())));
     }
 
     @Test

@@ -41,8 +41,8 @@ abstract class AbstractRunJob extends AbstractEngineering {
         var rWorkspaceId = renderRequired(runContext, workspaceId, "workspaceId");
         var rParameters = runContext.render(parameters).asMap(String.class, Object.class);
         var rWait = runContext.render(wait).as(Boolean.class).orElse(Boolean.TRUE);
-        var rPollFrequency = runContext.render(pollFrequency).as(Duration.class).orElse(Duration.ofSeconds(5));
-        var rTimeout = runContext.render(timeout).as(Duration.class).orElse(Duration.ofHours(1));
+        var rPollFrequency = runContext.render(pollFrequency).as(Duration.class).orElse(DEFAULT_POLL_FREQUENCY);
+        var rTimeout = runContext.render(timeout).as(Duration.class).orElse(DEFAULT_TIMEOUT);
 
         if (isCancelled()) {
             throw new KilledException("Task was killed before the %s job was submitted.".formatted(jobType));
@@ -65,7 +65,7 @@ abstract class AbstractRunJob extends AbstractEngineering {
                 .build();
 
             var response = client.request(request, String.class);
-            int status = response.getStatus().getCode();
+            var status = response.getStatus().getCode();
             if (status != 202) {
                 throw new IllegalStateException("Job submit failed with HTTP %d: %s".formatted(status, response.getBody()));
             }
@@ -85,13 +85,10 @@ abstract class AbstractRunJob extends AbstractEngineering {
         }
 
         cancelJobOnKill(runContext, httpConfiguration, locationHeader, jobInstanceId, token);
-        if (isCancelled()) {
-            throw new KilledException("%s job '%s' was killed before completion.".formatted(jobType, jobInstanceId));
-        }
 
         var jobInstance = pollUntilTerminal(runContext, httpConfiguration, locationHeader, jobInstanceId, jobType, token, rPollFrequency, rTimeout);
         if (TERMINAL_FAILED.contains(jobInstance.getStatus())) {
-            throw new RuntimeException(failureMessage(jobType, jobInstance));
+            throw new IllegalStateException(failureMessage(jobType, jobInstance));
         }
         return new JobResult(jobInstanceId, jobInstance.getStatus());
     }

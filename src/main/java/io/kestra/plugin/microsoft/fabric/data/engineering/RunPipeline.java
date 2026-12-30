@@ -79,7 +79,7 @@ public class RunPipeline extends AbstractRunJob implements RunnableTask<RunPipel
 
     @Override
     public Output run(RunContext runContext) throws Exception {
-        var rPipelineId = runContext.render(pipelineId).as(String.class).orElseThrow();
+        var rPipelineId = renderRequired(runContext, pipelineId, "pipelineId");
         var result = submitAndWait(runContext, rPipelineId, "Pipeline");
         return Output.builder()
             .runId(result.jobInstanceId())
